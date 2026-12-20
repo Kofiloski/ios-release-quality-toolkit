@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,86 @@ class ToolkitTests(unittest.TestCase):
             with self.subTest(path=path):
                 with self.assertRaises(ValueError):
                     validator.plugin_file(path, "logo")
+
+    def test_skill_links_resolve_within_the_bundle(self) -> None:
+        validator = load_validator()
+        with TemporaryDirectory() as directory:
+            bundle = Path(directory).resolve()
+            skills = bundle / "skills"
+            skill = skills / "example"
+            references = skill / "references"
+            references.mkdir(parents=True)
+            (references / "Guide (native).md").touch()
+            (references / "evidence.md").touch()
+            (references / "my_file.md").touch()
+            (skill / "assets").mkdir()
+            (skill / "assets" / "thumb.png").touch()
+            (skill / "SKILL.md").write_text(
+                '[Guide](<references/Guide (native).md#setup> "Native setup")\n'
+                '[Guide]: references/Guide%20(native).md\n'
+                '[Policy](https://example.com/)\n'
+                '[CDN](//example.com/resource)\n'
+                '[Start](#start)\n'
+                r'[Escaped path](references/my\_file.md)' '\n'
+                '[![Diagram](assets/thumb.png)](references/evidence.md)\n'
+                '[Wrapped\nguide](\n  references/evidence.md)\n'
+                '[Something unfinished\n\n](absent.md)\n'
+                '[Something unfinished\n> ](absent.md)\n\n'
+                '> [Something unfinished\n# ](absent.md)\n\n'
+                'Read `references/evidence.md`.\n'
+                '`literal [example](absent.md)`\n'
+                '````markdown\n```\n> [Example](absent.md)\n````\n\n'
+                '10. An example\n\n      ~~~markdown\n    [Example](absent.md)\n    ~~~\n'
+                '11. ```markdown\n    [Example](absent.md)\n    ```\n\n'
+                '> ```markdown\n> [Example](absent.md)\n> ```\n\n'
+                '12. Quoted example\n    > ```markdown\n    > [Example](absent.md)\n    > ```\n',
+                encoding="utf-8",
+            )
+            (references / "overview.md").write_text(
+                '[Sibling](evidence.md) and `references/evidence.md`\n',
+                encoding="utf-8",
+            )
+
+            validator.validate_skill_links(skills, bundle)
+
+    def test_skill_links_reject_missing_paths_and_archive_escapes(self) -> None:
+        validator = load_validator()
+        for text, error in (
+            ("[Guide](missing.md)", "missing bundled path"),
+            ("[Guide]: missing.md", "missing bundled path"),
+            ("Read `references/missing.md`", "missing bundled path"),
+            ("[Wrong case](references/Evidence.md)", "missing bundled path"),
+            ("```xcodebuild``` runs tests.\n[Guide](missing.md)", "missing bundled path"),
+            ("10. Example\n    ```\n    example\n\n[Guide](missing.md)", "missing bundled path"),
+            ("> ```\n> Example\n\n> [Guide](missing.md)", "missing bundled path"),
+            ("[![Diagram](assets/thumb.png)](references/missing.md)", "missing bundled path"),
+            ("[Guide [iOS]](missing.md)", "missing bundled path"),
+            ("[Release\n evidence](references/missing.md)", "missing bundled path"),
+            ("- See the [release\nevidence](references/missing.md)", "missing bundled path"),
+            ("> See the [release\nevidence](references/missing.md)", "missing bundled path"),
+            ("[Guide](\n  missing.md)", "missing bundled path"),
+            ("[Guide]:\n  missing.md", "missing bundled path"),
+            (r"\\[Guide](missing.md)", "missing bundled path"),
+            (r"[Guide](references\missing.md)", "non-portable bundled path"),
+            (r"[Guide]: references\missing.md", "non-portable bundled path"),
+            (r"Read `references\missing.md`", "non-portable bundled path"),
+            (r"[Guide](C:\guide.md)", "non-portable bundled path"),
+            ("[Outside](../../../private.md)", "outside the plugin archive"),
+            ("[Absolute](/tmp/guide.md)", "outside the plugin archive"),
+        ):
+            with self.subTest(text=text), TemporaryDirectory() as directory:
+                bundle = Path(directory).resolve()
+                skills = bundle / "skills"
+                skill = skills / "example"
+                (skill / "references").mkdir(parents=True)
+                (skill / "references" / "evidence.md").touch()
+                (skill / "assets").mkdir()
+                (skill / "assets" / "thumb.png").touch()
+                source = skill / "SKILL.md"
+                source.write_text(text, encoding="utf-8")
+
+                with self.assertRaisesRegex(ValueError, rf"skills/example/SKILL.md.*{error}"):
+                    validator.validate_skill_links(skills, bundle)
 
     def test_tag_push_can_create_a_release_without_personal_auth(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(

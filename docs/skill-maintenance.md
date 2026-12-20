@@ -39,4 +39,6 @@ python3 scripts/check-toolkit.py
 python3 -m unittest discover -s tests -v
 ```
 
+The checker resolves relative Markdown links from the document and backticked `references/`, `assets/`, and `scripts/` paths from the skill directory. Targets must stay inside the plugin archive and match the on-disk filename case. The checker skips example links in fenced code blocks.
+
 Maintainers publish a version by pushing its exact `vX.Y.Z` tag. The tag workflow validates the plugin and creates the GitHub release with the built-in repository token; no personal GitHub API or organization OAuth scope is required. Documentation-only follow-ups do not require a new version or moving a published release tag.

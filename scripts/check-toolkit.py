@@ -6,7 +6,10 @@ from __future__ import annotations
 import json
 import re
 import sys
-from pathlib import Path
+from itertools import chain
+from pathlib import Path, PureWindowsPath
+from string import punctuation
+from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +37,30 @@ BLOCK_SCALAR_START = re.compile(
     r"^[ ]*(?:-[ ]*)?(?:[A-Za-z0-9_-]+|['\"][^'\"]+['\"]):"
     r"[ ]*[|>][0-9+-]*[ ]*(?:#.*)?$"
 )
+MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+MARKDOWN_LIST_ITEM = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=\S)")
+MARKDOWN_QUOTE = re.compile(r"^( *)> ?")
+MARKDOWN_BLOCK_LINE = re.compile(
+    r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:(?:- *){3,}|(?:_ *){3,}|(?:\* *){3,})$)"
+)
+MARKDOWN_DESTINATION = r"(?P<destination><[^<>\n]*>|(?:\\[^\s]|[^\s()<>\\]|\([^()\n]*\))+)"
+MARKDOWN_ESCAPE_PATTERN = r"\\([" + re.escape(punctuation) + r"])"
+MARKDOWN_ESCAPE = re.compile(MARKDOWN_ESCAPE_PATTERN)
+MARKDOWN_TITLE = r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?"""
+MARKDOWN_INLINE = re.compile(
+    MARKDOWN_ESCAPE_PATTERN
+    + r"|(?P<ticks>`+)(?P<code>.+?)(?P=ticks)(?!`)"
+    r"|(?P<open>\[)"
+    r"|\]\([ \t]*"
+    + MARKDOWN_DESTINATION + MARKDOWN_TITLE + r"[ \t]*\)"
+    r"|(?P<close>\])"
+)
+MARKDOWN_REFERENCE = re.compile(
+    r"^ {0,3}\[(?!\^)(?:\\[^\n]|[^\]\\\n])+\]:[ \t]*(?:\n[ \t]*)?"
+    + MARKDOWN_DESTINATION + MARKDOWN_TITLE + r"[ \t]*$",
+    re.MULTILINE,
+)
+SKILL_RESOURCE = re.compile(r"(?:references|assets|scripts)[/\\][A-Za-z0-9_./\\%#-]+")
 
 
 def fail(message: str) -> None:
@@ -83,6 +110,122 @@ def plugin_file(value: object, field: str) -> Path:
     if not candidate.is_file():
         fail(f"plugin interface {field} does not resolve to a file")
     return candidate
+
+
+def markdown_lines_outside_fences(text: str):
+    """Yield prose lines with empty strings separating paragraphs."""
+    list_containers: list[tuple[int, int]] = []
+    fence = ""
+    quote_depth = 0
+    for line in text.splitlines():
+        line = line.expandtabs(4)
+        depth = 0
+        while not fence or depth < quote_depth:
+            quote = MARKDOWN_QUOTE.match(line)
+            if not quote:
+                break
+            line = quote[1] + line[quote.end():]
+            depth += 1
+        if depth > quote_depth:
+            yield ""
+        elif depth < quote_depth:
+            fence = ""
+        quote_depth = depth
+
+        indent = len(line) - len(line.lstrip(" "))
+        blank = not line.strip()
+        while list_containers:
+            item_indent, item_depth = list_containers[-1]
+            if depth >= item_depth and (blank or indent >= item_indent):
+                break
+            list_containers.pop()
+            fence = ""
+        if blank:
+            yield ""
+            continue
+        container = list_containers[-1][0] if list_containers else 0
+        content = line[container:]
+        if not fence and MARKDOWN_BLOCK_LINE.match(content):
+            yield ""
+            yield content
+            yield ""
+            continue
+        if not fence and (item := MARKDOWN_LIST_ITEM.match(content)):
+            list_containers.append((container + item.end(), depth))
+            content = content[item.end():]
+            yield ""
+
+        marker = MARKDOWN_FENCE.match(content)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker and (marker[1].startswith("~") or "`" not in marker[2]):
+            fence = marker[1]
+            yield ""
+            continue
+        yield content
+
+
+def skill_link_destinations(text: str):
+    paragraph: list[str] = []
+    for line in chain(markdown_lines_outside_fences(text), ("",)):
+        if line:
+            paragraph.append(line)
+            continue
+        if not paragraph:
+            continue
+        block = "\n".join(paragraph)
+        paragraph.clear()
+        for reference in MARKDOWN_REFERENCE.finditer(block):
+            yield reference["destination"], False
+
+        prose = " ".join(MARKDOWN_REFERENCE.sub("", block).splitlines())
+        brackets = 0
+        for match in MARKDOWN_INLINE.finditer(prose):
+            destination = match["destination"]
+            if match["open"]:
+                brackets += 1
+            elif match["close"] or destination is not None:
+                if brackets:
+                    brackets -= 1
+                    if destination is not None:
+                        yield destination, False
+            elif (code := match["code"]) and SKILL_RESOURCE.fullmatch(code):
+                yield code, True
+
+
+def path_exists_with_exact_case(root: Path, relative: Path) -> bool:
+    directory = root
+    for part in relative.parts:
+        if not directory.is_dir() or not any(entry.name == part for entry in directory.iterdir()):
+            return False
+        directory /= part
+    return True
+
+
+def validate_skill_links(skills_root: Path, plugin_root: Path) -> None:
+    for source in sorted(skills_root.rglob("*.md")):
+        skill_root = skills_root / source.relative_to(skills_root).parts[0]
+        for destination, skill_relative in skill_link_destinations(source.read_text(encoding="utf-8")):
+            target = destination.strip("<>")
+            if not skill_relative:
+                target = MARKDOWN_ESCAPE.sub(r"\1", target)
+            url = urlsplit(target)
+            windows_drive = PureWindowsPath(target).drive
+            if target.startswith("//") or (url.scheme and not windows_drive) or not url.path:
+                continue
+            location = source.relative_to(plugin_root)
+            local_path = unquote(url.path)
+            if "\\" in local_path or windows_drive:
+                fail(f"{location} links to a non-portable bundled path: {destination}")
+            path = Path(local_path)
+            base = skill_root if skill_relative else source.parent
+            candidate = (base / path).resolve()
+            if path.is_absolute() or not candidate.is_relative_to(plugin_root):
+                fail(f"{location} links outside the plugin archive: {destination}")
+            if not path_exists_with_exact_case(plugin_root, candidate.relative_to(plugin_root)):
+                fail(f"{location} links to a missing bundled path: {destination}")
 
 
 def action_references(text: str):
@@ -243,6 +386,8 @@ def validate() -> None:
             and (path.suffix in {".pyc", ".pyo"} or "__pycache__" in path.parts)
         ):
             fail(f"generated Python bytecode must not ship: {path.relative_to(ROOT)}")
+
+    validate_skill_links(skills_root, PLUGIN_ROOT)
 
 
 def main() -> int:
